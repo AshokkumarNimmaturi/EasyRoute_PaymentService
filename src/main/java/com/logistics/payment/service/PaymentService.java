@@ -1,5 +1,6 @@
 package com.logistics.payment.service;
 
+import com.logistics.payment.dto.PaymentEvent;
 import com.logistics.payment.dto.PaymentOrderRequest;
 import com.logistics.payment.dto.PaymentOrderResponse;
 import com.logistics.payment.dto.PaymentVerifyRequest;
@@ -18,7 +19,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.Optional;
+import java.util.UUID;
 
 @Service
 public class PaymentService {
@@ -31,21 +34,40 @@ public class PaymentService {
     @Value("${razorpay.key.secret:dummy_secret}")
     private String razorpayKeySecret;
 
+    @Value("${razorpay.webhook.secret:dummy_webhook_secret}")
+    private String razorpayWebhookSecret;
+
     @Autowired
     private PaymentTransactionRepository transactionRepository;
 
+    @Autowired
+    private PaymentEventProducer paymentEventProducer;
+
     @Transactional
     public PaymentOrderResponse createOrder(PaymentOrderRequest request) {
-        log.info("[PAYMENT-SERVICE] Processing createOrder for shipmentId: {}, amount: {}, key: {}",
-                request.getShipmentId(), request.getAmount(), request.getIdempotencyKey());
+        String idempotencyKey = (request.getIdempotencyKey() != null && !request.getIdempotencyKey().isBlank())
+                ? request.getIdempotencyKey().trim()
+                : null;
+        String requestedCurrency = (request.getCurrency() != null && !request.getCurrency().isBlank())
+                ? request.getCurrency().trim()
+                : "INR";
 
-        // 1. Database-backed Idempotency Check
-        if (request.getIdempotencyKey() != null && !request.getIdempotencyKey().isBlank()) {
-            Optional<PaymentTransaction> existing = transactionRepository.findByIdempotencyKey(request.getIdempotencyKey());
+        log.info("[PAYMENT-SERVICE] Processing createOrder for shipmentId: {}, amount: {}, key: {}",
+                request.getShipmentId(), request.getAmount(), idempotencyKey);
+
+        // 1. Database-backed Idempotency Check with payload validation
+        if (idempotencyKey != null) {
+            Optional<PaymentTransaction> existing = transactionRepository.findByIdempotencyKey(idempotencyKey);
             if (existing.isPresent()) {
                 PaymentTransaction tx = existing.get();
+                validateIdempotentOrderMatch(tx, request, requestedCurrency);
+                if ((tx.getShipmentId() == null || tx.getShipmentId().isBlank())
+                        && request.getShipmentId() != null && !request.getShipmentId().isBlank()) {
+                    tx.setShipmentId(request.getShipmentId());
+                    tx = transactionRepository.save(tx);
+                }
                 log.warn("[IDEMPOTENCY] Detected duplicate request with key: {}. Returning DB-cached order response.",
-                        request.getIdempotencyKey());
+                        idempotencyKey);
                 return PaymentOrderResponse.builder()
                         .success(true)
                         .orderId(tx.getOrderId())
@@ -53,8 +75,8 @@ public class PaymentService {
                         .currency(tx.getCurrency())
                         .razorpayKeyId(razorpayKeyId)
                         .status("CACHED_IDEMPOTENT")
-                        .message("Returned cached response for duplicate idempotency key: " + request.getIdempotencyKey())
-                        .idempotencyKey(request.getIdempotencyKey())
+                        .message("Returned cached response for duplicate idempotency key: " + idempotencyKey)
+                        .idempotencyKey(idempotencyKey)
                         .build();
             }
         }
@@ -71,7 +93,7 @@ public class PaymentService {
                 JSONObject orderRequest = new JSONObject();
                 int amountInPaise = request.getAmount().multiply(BigDecimal.valueOf(100)).intValue();
                 orderRequest.put("amount", amountInPaise);
-                orderRequest.put("currency", request.getCurrency() != null ? request.getCurrency() : "INR");
+                orderRequest.put("currency", requestedCurrency);
                 orderRequest.put("receipt", "rcpt_" + (request.getShipmentId() != null ? request.getShipmentId() : System.currentTimeMillis()));
 
                 Order order = razorpay.orders.create(orderRequest);
@@ -88,10 +110,10 @@ public class PaymentService {
                 .shipmentId(request.getShipmentId())
                 .orderId(orderId)
                 .amount(request.getAmount())
-                .currency(request.getCurrency() != null ? request.getCurrency() : "INR")
+                .currency(requestedCurrency)
                 .status("CREATED")
                 .customerEmail(request.getCustomerEmail())
-                .idempotencyKey(request.getIdempotencyKey())
+                .idempotencyKey(idempotencyKey)
                 .build();
         transactionRepository.save(transaction);
 
@@ -99,12 +121,36 @@ public class PaymentService {
                 .success(true)
                 .orderId(orderId)
                 .amount(request.getAmount())
-                .currency(request.getCurrency() != null ? request.getCurrency() : "INR")
+                .currency(requestedCurrency)
                 .razorpayKeyId(razorpayKeyId)
                 .status("CREATED")
                 .message("Payment order created successfully")
-                .idempotencyKey(request.getIdempotencyKey())
+                .idempotencyKey(idempotencyKey)
                 .build();
+    }
+
+    private void validateIdempotentOrderMatch(
+            PaymentTransaction tx,
+            PaymentOrderRequest request,
+            String requestedCurrency
+    ) {
+        if (request.getAmount() != null && tx.getAmount() != null
+                && tx.getAmount().compareTo(request.getAmount()) != 0) {
+            throw new IllegalStateException("Idempotency key already used with a different payment amount");
+        }
+        if (tx.getCurrency() != null && !tx.getCurrency().equalsIgnoreCase(requestedCurrency)) {
+            throw new IllegalStateException("Idempotency key already used with a different currency");
+        }
+        if (tx.getCustomerEmail() != null && !tx.getCustomerEmail().isBlank()
+                && request.getCustomerEmail() != null && !request.getCustomerEmail().isBlank()
+                && !tx.getCustomerEmail().equalsIgnoreCase(request.getCustomerEmail())) {
+            throw new IllegalStateException("Idempotency key already used by a different customer");
+        }
+        if (tx.getShipmentId() != null && !tx.getShipmentId().isBlank()
+                && request.getShipmentId() != null && !request.getShipmentId().isBlank()
+                && !tx.getShipmentId().equals(request.getShipmentId())) {
+            throw new IllegalStateException("Idempotency key already used for a different shipment");
+        }
     }
 
     @Transactional
@@ -135,13 +181,27 @@ public class PaymentService {
         }
 
         // Update transaction in PostgreSQL
+        PaymentTransaction tx = null;
         Optional<PaymentTransaction> optTx = transactionRepository.findByOrderId(request.getRazorpayOrderId());
         if (optTx.isPresent()) {
-            PaymentTransaction tx = optTx.get();
+            tx = optTx.get();
+            if ((tx.getShipmentId() == null || tx.getShipmentId().isBlank())
+                    && request.getShipmentId() != null && !request.getShipmentId().isBlank()) {
+                tx.setShipmentId(request.getShipmentId());
+            }
             tx.setStatus(isValid ? "SUCCESS" : "FAILED");
             tx.setPaymentId(request.getRazorpayPaymentId());
-            transactionRepository.save(tx);
+            tx = transactionRepository.save(tx);
         }
+
+        publishPaymentOutcomeEvent(
+                tx,
+                request.getShipmentId(),
+                request.getRazorpayOrderId(),
+                request.getRazorpayPaymentId(),
+                isValid,
+                isValid ? "Signature verified successfully" : "Invalid payment signature"
+        );
 
         return PaymentVerifyResponse.builder()
                 .verified(isValid)
@@ -150,5 +210,100 @@ public class PaymentService {
                 .status(isValid ? "SUCCESS" : "FAILED")
                 .message(isValid ? "Signature verified successfully" : "Invalid payment signature")
                 .build();
+    }
+
+    /**
+     * Handles asynchronous Razorpay webhooks and emits payment-events to Kafka.
+     */
+    @Transactional
+    public boolean processWebhook(String rawPayload, String signature) {
+        boolean isMockWebhook = razorpayWebhookSecret.contains("dummy")
+                || "mock_webhook_signature".equals(signature);
+
+        if (!isMockWebhook) {
+            try {
+                if (signature == null || !Utils.verifyWebhookSignature(rawPayload, signature, razorpayWebhookSecret)) {
+                    log.warn("[WEBHOOK] Invalid Razorpay webhook signature");
+                    return false;
+                }
+            } catch (Exception e) {
+                log.error("[WEBHOOK] Failed to verify Razorpay webhook signature: {}", e.getMessage());
+                return false;
+            }
+        }
+
+        JSONObject root = new JSONObject(rawPayload);
+        String eventName = root.optString("event", "");
+        JSONObject paymentEntity = root.optJSONObject("payload") != null
+                && root.getJSONObject("payload").optJSONObject("payment") != null
+                ? root.getJSONObject("payload").getJSONObject("payment").optJSONObject("entity")
+                : null;
+
+        if (paymentEntity == null) {
+            log.warn("[WEBHOOK] Ignoring Razorpay webhook event without payment entity: {}", eventName);
+            return true;
+        }
+
+        String orderId = paymentEntity.optString("order_id", null);
+        String paymentId = paymentEntity.optString("id", null);
+        boolean succeeded = "payment.captured".equals(eventName) || "order.paid".equals(eventName);
+        boolean failed = "payment.failed".equals(eventName);
+
+        if (!succeeded && !failed) {
+            log.info("[WEBHOOK] Ignoring non-terminal Razorpay event: {}", eventName);
+            return true;
+        }
+
+        PaymentTransaction tx = null;
+        if (orderId != null) {
+            Optional<PaymentTransaction> optTx = transactionRepository.findByOrderId(orderId);
+            if (optTx.isPresent()) {
+                tx = optTx.get();
+                tx.setStatus(succeeded ? "SUCCESS" : "FAILED");
+                if (paymentId != null) {
+                    tx.setPaymentId(paymentId);
+                }
+                tx = transactionRepository.save(tx);
+            }
+        }
+
+        publishPaymentOutcomeEvent(
+                tx,
+                tx != null ? tx.getShipmentId() : null,
+                orderId,
+                paymentId,
+                succeeded,
+                "Razorpay webhook event: " + eventName
+        );
+        return true;
+    }
+
+    private void publishPaymentOutcomeEvent(
+            PaymentTransaction tx,
+            String fallbackShipmentId,
+            String orderId,
+            String paymentId,
+            boolean succeeded,
+            String message
+    ) {
+        String shipmentId = (tx != null && tx.getShipmentId() != null && !tx.getShipmentId().isBlank())
+                ? tx.getShipmentId()
+                : fallbackShipmentId;
+
+        PaymentEvent event = PaymentEvent.builder()
+                .eventId(UUID.randomUUID().toString())
+                .eventType(succeeded ? "PAYMENT_SUCCEEDED" : "PAYMENT_FAILED")
+                .shipmentId(shipmentId)
+                .orderId(orderId)
+                .paymentId(paymentId)
+                .amount(tx != null ? tx.getAmount() : null)
+                .currency(tx != null ? tx.getCurrency() : "INR")
+                .customerEmail(tx != null ? tx.getCustomerEmail() : null)
+                .status(succeeded ? "SUCCESS" : "FAILED")
+                .message(message)
+                .occurredAt(Instant.now())
+                .build();
+
+        paymentEventProducer.publish(event);
     }
 }

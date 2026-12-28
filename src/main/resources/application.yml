@@ -7,9 +7,9 @@ spring:
   config:
     import: optional:file:.env[.properties]
 
-  # PostgreSQL Datasource Configuration
+  # PostgreSQL Datasource Configuration (isolated Payment database)
   datasource:
-    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:easyroute_db}
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${PAYMENT_DB_NAME:easyroute_payment_db}
     username: ${DB_USER:postgres}
     password: ${DB_PASSWORD:root}
     driver-class-name: org.postgresql.Driver
@@ -23,16 +23,30 @@ spring:
         format_sql: false
         dialect: org.hibernate.dialect.PostgreSQLDialect
 
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+
+app:
+  kafka:
+    topics:
+      payment-events: payment-events
+
 # Razorpay Configuration
 razorpay:
   key:
     id: ${RAZORPAY_KEY_ID:rzp_test_placeholder}
     secret: ${RAZORPAY_KEY_SECRET:dummy_secret}
+  webhook:
+    secret: ${RAZORPAY_WEBHOOK_SECRET:dummy_webhook_secret}
 
 eureka:
   client:
     service-url:
-      defaultZone: http://localhost:8761/eureka/
+      defaultZone: ${EUREKA_CLIENT_SERVICEURL_DEFAULTZONE:http://localhost:8761/eureka/}
   instance:
     prefer-ip-address: true
     instance-id: ${spring.application.name}:${server.port}

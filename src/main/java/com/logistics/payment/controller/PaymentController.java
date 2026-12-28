@@ -8,6 +8,7 @@ import com.logistics.payment.service.PaymentService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -78,6 +79,30 @@ public class PaymentController {
         try {
             PaymentOrderResponse response = paymentService.createOrder(request);
             return ResponseEntity.status(HttpStatus.CREATED).body(response);
+        } catch (DataIntegrityViolationException e) {
+            if (request.getIdempotencyKey() != null && !request.getIdempotencyKey().isBlank()) {
+                try {
+                    PaymentOrderResponse response = paymentService.createOrder(request);
+                    return ResponseEntity.status(HttpStatus.CREATED).body(response);
+                } catch (IllegalStateException conflict) {
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                            "status", 409,
+                            "error", "Idempotency Conflict",
+                            "message", conflict.getMessage()
+                    ));
+                }
+            }
+            Map<String, Object> errorBody = new HashMap<>();
+            errorBody.put("status", 409);
+            errorBody.put("error", "Conflict");
+            errorBody.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(errorBody);
+        } catch (IllegalStateException e) {
+            Map<String, Object> errorBody = new HashMap<>();
+            errorBody.put("status", 409);
+            errorBody.put("error", "Idempotency Conflict");
+            errorBody.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(errorBody);
         } catch (Exception e) {
             Map<String, Object> errorBody = new HashMap<>();
             errorBody.put("status", 500);
@@ -95,6 +120,18 @@ public class PaymentController {
         } else {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(response);
         }
+    }
+
+    @PostMapping("/webhook")
+    public ResponseEntity<Map<String, Object>> handleRazorpayWebhook(
+            @RequestBody String rawPayload,
+            @RequestHeader(value = "X-Razorpay-Signature", required = false) String signature) {
+        boolean accepted = paymentService.processWebhook(rawPayload, signature);
+        if (!accepted) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(Map.of("accepted", false, "message", "Invalid webhook signature"));
+        }
+        return ResponseEntity.ok(Map.of("accepted", true, "message", "Webhook processed"));
     }
 
     /**
